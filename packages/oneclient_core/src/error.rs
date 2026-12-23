@@ -104,13 +104,14 @@ impl LauncherError {
         )
     }
 
-    /// A dialog the user backed out of rather than anything that went wrong
+    /// Something the user backed out of rather than anything that went wrong
     #[must_use]
     pub fn is_cancelled(&self) -> bool {
         self.is_login_cancelled()
             || matches!(
                 self,
                 LauncherError::JavaError(oneclient_java::JavaError::Cancelled)
+                    | LauncherError::GameError(crate::game::GameError::LaunchCancelled)
             )
     }
 

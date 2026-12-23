@@ -24,6 +24,9 @@ pub enum GameError {
     #[error("processor main class not found for {0}")]
     ProcessorMainClass(String),
 
+    #[error("the launch was cancelled")]
+    LaunchCancelled,
+
     #[error("cluster {0} is already running")]
     AlreadyRunning(i64),
 

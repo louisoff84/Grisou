@@ -462,6 +462,7 @@ fn config_owned_names(dir: &Path) -> Vec<OsString> {
             paths::settings_file(),
             paths::damaged_settings_file(),
             paths::auth_file(),
+            paths::damaged_auth_file(),
             paths::logs_dir(),
             paths::ipc_socket(),
             paths::ipc_lock(),

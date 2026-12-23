@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use sysinfo::{Pid, ProcessesToUpdate, System};
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use oneclient_events::LaunchStage;
 
@@ -147,6 +148,8 @@ impl Drop for SyncGuard<'_> {
 pub struct GameProcessManager {
     inner: Mutex<HashMap<i64, GameProcess>>,
     kills: Mutex<HashMap<i64, oneshot::Sender<()>>>,
+    /// Launches still preparing, until their game has a process to kill
+    launches: Mutex<HashMap<i64, CancellationToken>>,
     dirs: Mutex<HashMap<i64, PathBuf>>,
     syncs: Mutex<HashMap<i64, [PathBuf; 2]>>,
     natives: Mutex<HashMap<i64, PathBuf>>,
@@ -170,7 +173,26 @@ impl GameProcessManager {
         self.launching.try_lock().ok()
     }
 
+    /// The token [`Self::kill`] cancels while the launch has no process yet
+    pub fn begin_launch(&self, cluster_id: i64) -> CancellationToken {
+        let cancel = CancellationToken::new();
+        self.launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(cluster_id, cancel.clone());
+        cancel
+    }
+
     pub fn register_kill(&self, cluster_id: i64, tx: oneshot::Sender<()>) {
+        // Held across both so a stop lands on either the launch or its process
+        let mut launches = self.launches.lock().unwrap_or_else(PoisonError::into_inner);
+        if launches
+            .remove(&cluster_id)
+            .is_some_and(|cancel| cancel.is_cancelled())
+        {
+            let _ = tx.send(());
+            return;
+        }
         self.kills
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -179,6 +201,16 @@ impl GameProcessManager {
 
     #[tracing::instrument(skip(self), level = "debug")]
     pub fn kill(&self, cluster_id: i64) -> bool {
+        if let Some(cancel) = self
+            .launches
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&cluster_id)
+        {
+            tracing::debug!(cluster_id, "cancelling a launch that is still preparing");
+            cancel.cancel();
+            return true;
+        }
         match self
             .kills
             .lock()
@@ -221,6 +253,10 @@ impl GameProcessManager {
 
     pub fn remove(&self, cluster_id: i64) {
         self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&cluster_id);
+        self.launches
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&cluster_id);
@@ -413,6 +449,18 @@ impl GameProcessManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_that_lands_just_before_the_game_starts_still_stops_it() {
+        let games = GameProcessManager::new();
+        let _cancel = games.begin_launch(1);
+        assert!(games.kill(1));
+
+        let (tx, mut rx) = oneshot::channel();
+        games.register_kill(1, tx);
+
+        assert!(rx.try_recv().is_ok());
+    }
 
     #[test]
     fn the_shared_dir_takes_one_game() {

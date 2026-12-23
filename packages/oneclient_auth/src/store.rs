@@ -18,6 +18,9 @@ pub struct CredentialsStore {
     disk_backed: bool,
     #[serde(skip)]
     disk_stamp: Option<(SystemTime, u64)>,
+    /// The file on disk holds accounts that could not be read, so it must not be overwritten
+    #[serde(skip)]
+    unreadable: bool,
 }
 
 impl CredentialsStore {
@@ -25,7 +28,10 @@ impl CredentialsStore {
     pub async fn load() -> AuthResult<Self> {
         let path = paths::auth_file()?;
         let disk_stamp = stamp(&path);
-        let mut store = Self::read(&path).await.unwrap_or_default();
+        let read = Self::read(&path).await;
+        let unreadable = read.is_none();
+        let mut store = read.unwrap_or_default();
+        store.unreadable = unreadable;
         store.disk_backed = true;
         store.disk_stamp = disk_stamp;
         Ok(store)
@@ -65,6 +71,7 @@ impl CredentialsStore {
         tracing::debug!("auth file changed on disk, reloading");
         self.disk_stamp = disk_stamp;
         if let Some(fresh) = Self::read(&path).await {
+            self.unreadable = false;
             self.users = fresh.users;
             self.default_user = fresh.default_user;
         }
@@ -73,6 +80,13 @@ impl CredentialsStore {
     #[tracing::instrument(level = "debug", skip_all)]
     pub async fn save(&mut self) -> AuthResult<()> {
         let path = paths::auth_file()?;
+
+        if self.unreadable && path.exists() {
+            let aside = paths::damaged_auth_file()?;
+            polyio::rename(&path, &aside).await?;
+            tracing::warn!(path = %aside.display(), "kept the auth file that could not be read");
+        }
+        self.unreadable = false;
 
         polyio::write_json_atomic_private(&path, &*self).await?;
         self.disk_stamp = stamp(&path);

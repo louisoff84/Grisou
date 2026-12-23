@@ -131,7 +131,7 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
         let downloaded = Cell::new(0u64);
         let last_sent = Cell::new(0u64);
 
-        let bytes = update.download_extended(
+        let fetched = update.download_extended(
             |chunk, total| {
                 let now = downloaded.get() + chunk as u64;
                 downloaded.set(now);
@@ -146,12 +146,14 @@ async fn download_and_install(update: Update, events: EventBus) -> anyhow::Resul
                 }
             },
             || {},
-        )?;
+        );
 
-        let total = downloaded.get().max(1);
-        events.progress(progress_id, &label, total, total);
-
-        if let Err(err) = install(&update, bytes) {
+        let installed = fetched.map_err(anyhow::Error::from).and_then(|bytes| {
+            let total = downloaded.get().max(1);
+            events.progress(progress_id, &label, total, total);
+            install(&update, bytes)
+        });
+        if let Err(err) = installed {
             events.fail_progress(
                 progress_id,
                 t("oneclient.updater.failed.title"),
@@ -284,6 +286,50 @@ fn install(update: &Update, bytes: Vec<u8>) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_download_ends_its_progress_card() {
+        use oneclient_events::{Event, Level, ProgressEvent};
+
+        let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+            .and_then(|listener| listener.local_addr())
+            .unwrap()
+            .port();
+        let update = Update {
+            config: cargo_packager_updater::Config::default(),
+            body: None,
+            current_version: "1.0.0".into(),
+            version: "2.0.0".into(),
+            date: None,
+            target: "linux-x86_64".into(),
+            extract_path: std::path::PathBuf::new(),
+            download_url: format!("http://127.0.0.1:{unused_port}/update")
+                .parse()
+                .unwrap(),
+            signature: String::new(),
+            timeout: Some(std::time::Duration::from_secs(5)),
+            headers: Default::default(),
+            format: cargo_packager_updater::UpdateFormat::AppImage,
+        };
+        let (events, mut sent) = EventBus::channel();
+
+        assert!(download_and_install(update, events).await.is_err());
+
+        let mut last = None;
+        while let Ok(event) = sent.try_recv() {
+            last = Some(event);
+        }
+        assert!(
+            matches!(
+                last,
+                Some(Event::Progress(ProgressEvent::Complete {
+                    level: Level::Error,
+                    ..
+                }))
+            ),
+            "the card was left loading"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

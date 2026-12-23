@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use interfrost::api::minecraft::ArgumentType;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::ClusterStage;
 use crate::LauncherResult;
@@ -153,6 +154,7 @@ pub async fn launch_cluster_or_repair(
     // button and anything following the stages keep waiting
     state.games.set_stage(cluster_id, LaunchStage::Downloading);
     events.game_stage(cluster_id, LaunchStage::Downloading);
+    let cancel = state.games.begin_launch(cluster_id);
 
     let report = match crate::verify_cluster_files(state, cluster_id).await {
         Ok(report) => report,
@@ -173,6 +175,12 @@ pub async fn launch_cluster_or_repair(
         .notify((text.complete_title)())
         .body(report.summary())
         .send();
+
+    if let Err(err) = ensure_not_cancelled(&cancel) {
+        state.games.remove(cluster_id);
+        events.game_stage(cluster_id, LaunchStage::Exited);
+        return Err(crate::LauncherError::from(err).into());
+    }
 
     // Quietly, the retry announces `Checking` itself and refuses a cluster
     // that still looks active
@@ -200,6 +208,15 @@ fn jvm_args_with(profile_args: Option<&str>, extra: Option<&str>) -> String {
     }
 }
 
+/// Checked between the steps of a launch rather than dropping it wherever it is,
+/// a half-installed loader or half-placed mods folder is worse than a short wait
+fn ensure_not_cancelled(cancel: &CancellationToken) -> Result<(), GameError> {
+    if cancel.is_cancelled() {
+        return Err(GameError::LaunchCancelled);
+    }
+    Ok(())
+}
+
 async fn start(
     state: &Arc<LauncherState>,
     cluster_id: i64,
@@ -216,13 +233,17 @@ async fn start(
 
     // The stage goes first so a click while this waits is refused as already
     // active rather than queued behind it
+    let cancel = state.games.begin_launch(cluster_id);
     stage(LaunchStage::Checking);
     let launch_slot = match state.games.try_launch_slot() {
         Some(slot) => slot,
         None => {
             tracing::debug!(cluster_id, "another launch is preparing; waiting for it");
             stage(LaunchStage::Waiting);
-            let slot = state.games.launch_slot().await;
+            let slot = tokio::select! {
+                slot = state.games.launch_slot() => slot,
+                () = cancel.cancelled() => return Err(GameError::LaunchCancelled.into()),
+            };
             stage(LaunchStage::Checking);
             slot
         }
@@ -305,6 +326,8 @@ async fn start(
         tracing::warn!(cluster_id, error = %err, "failed to apply bundle java override");
     }
 
+    ensure_not_cancelled(&cancel)?;
+
     let cluster = if existing.stage == ClusterStage::Ready {
         existing
     } else {
@@ -327,6 +350,8 @@ async fn start(
             }
         }
     };
+    ensure_not_cancelled(&cancel)?;
+
     if cluster.uses_bundles()
         && let Err(err) = oneclient_content::bundles::install_cluster_bundles(
             cluster_id,
@@ -339,6 +364,8 @@ async fn start(
     {
         tracing::warn!(cluster_id, error = %err, "failed to install bundle content");
     }
+    ensure_not_cancelled(&cancel)?;
+
     let cluster = match crate::clusters::auto_update_loader(state, &cluster).await {
         Ok(updated) => updated.unwrap_or(cluster),
         Err(err) => {
@@ -405,6 +432,8 @@ async fn start(
         "resolved launch metadata"
     );
 
+    ensure_not_cancelled(&cancel)?;
+
     if let Some(dir) = crate::game::natives::natives_dir(&version_name) {
         state.games.set_natives(cluster_id, dir);
     }
@@ -448,6 +477,8 @@ async fn start(
         .java
         .check_legacy_macos(java, required_major, native_ok, search_for_java)
         .await?;
+
+    ensure_not_cancelled(&cancel)?;
 
     // Stats every library and the asset tree, the same work `plan_downloads`
     // already keeps off the runtime threads. `block_in_place` because
@@ -494,6 +525,7 @@ async fn start(
     }
 
     progress.finish();
+    ensure_not_cancelled(&cancel)?;
 
     stage(LaunchStage::Launching);
 
@@ -647,7 +679,19 @@ async fn start(
 
     drop(launch_slot);
 
-    if let Some(reason) = run_hook(profile.hook_pre.as_deref(), &cwd).await {
+    let hook_failure = match run_pre_launch_hook(profile.hook_pre.as_deref(), &cwd, &cancel).await {
+        Ok(failure) => failure,
+        Err(cancelled) => {
+            if !dedicated
+                && let Err(err) =
+                    crate::game::dematerialize_content(&state.services, &cluster, &cwd).await
+            {
+                tracing::warn!(cluster_id, error = %err, "failed to clear shared content after a cancelled launch");
+            }
+            return Err(cancelled.into());
+        }
+    };
+    if let Some(reason) = hook_failure {
         events
             .notify("Pre-launch command failed")
             .body(reason)
@@ -1000,7 +1044,7 @@ pub(crate) async fn finalize_session(
         recorder.finish_at(&end.ended_at.to_rfc3339(), code).await;
     }
 
-    if let Some(reason) = run_hook(post_hook, cwd).await {
+    if let Some(reason) = run_hook(post_hook, cwd, false).await {
         state
             .services
             .events
@@ -1420,7 +1464,20 @@ mod launch_env_tests {
 }
 
 #[tracing::instrument(skip(cwd), fields(hook), level = "debug")]
-async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
+/// `Ok` holds why the command failed, which does not stop the launch
+async fn run_pre_launch_hook(
+    hook: Option<&str>,
+    cwd: &Path,
+    cancel: &CancellationToken,
+) -> Result<Option<String>, GameError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(GameError::LaunchCancelled),
+        failure = run_hook(hook, cwd, true) => Ok(failure),
+    }
+}
+
+async fn run_hook(hook: Option<&str>, cwd: &Path, kill_on_drop: bool) -> Option<String> {
     let hook = hook.map(str::trim).filter(|h| !h.is_empty())?;
 
     #[cfg(windows)]
@@ -1437,6 +1494,7 @@ async fn run_hook(hook: Option<&str>, cwd: &Path) -> Option<String> {
     };
 
     command.current_dir(cwd);
+    command.kill_on_drop(kill_on_drop);
     command.stderr(Stdio::piped());
     command.stdin(Stdio::null());
     oneclient_common::process::no_window(command.as_std_mut());
@@ -1520,6 +1578,26 @@ fn stderr_detail(bytes: &[u8]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_pre_launch_command_that_never_ends_can_be_stopped() {
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop.cancel();
+        });
+
+        let stopped = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_pre_launch_hook(Some("sleep 60"), &std::env::temp_dir(), &cancel),
+        )
+        .await
+        .expect("the command kept the launch waiting");
+
+        assert!(matches!(stopped, Err(GameError::LaunchCancelled)));
+    }
 
     fn clean() -> Exit {
         Exit::Observed {

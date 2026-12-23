@@ -3,6 +3,7 @@ use freya::prelude::*;
 use freya::router::*;
 use oneclient_common::parse_mc_version;
 use oneclient_content::packages::ContentType;
+use oneclient_events::LaunchStage;
 
 use crate::components::{Button, Icon, IconType, TabBar, TabItem};
 use crate::hooks::{
@@ -197,7 +198,7 @@ impl Component for ClusterShell {
                 dispatch,
                 launch_state,
                 folder_in_use_tooltip,
-                game.is_running(cluster_id),
+                stop_tooltip(game.stage(cluster_id)),
                 // The instance's own folder, like the Versions page row button -
                 // game_dir() would open the shared group dir for shared clusters
                 cluster.dir().ok(),
@@ -326,6 +327,17 @@ impl Component for ClusterContentOutlet {
     }
 }
 
+/// `None` hides the button, checking starts before there is a launch to cancel
+fn stop_tooltip(stage: Option<LaunchStage>) -> Option<&'static str> {
+    match stage? {
+        LaunchStage::Running => Some(t("oneclient.layout.cluster.stop_game")),
+        LaunchStage::Waiting | LaunchStage::Downloading | LaunchStage::Launching => {
+            Some(t("oneclient.layout.cluster.cancel_launch"))
+        }
+        LaunchStage::Checking | LaunchStage::Exited => None,
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 fn cluster_header(
     title: String,
@@ -334,7 +346,7 @@ fn cluster_header(
     dispatch: crate::Actions,
     launch_state: (&'static str, bool),
     launch_tooltip: Option<String>,
-    running: bool,
+    stop_tooltip: Option<&'static str>,
     folder: Option<std::path::PathBuf>,
     mut sharing: State<bool>,
 ) -> impl IntoElement {
@@ -388,18 +400,16 @@ fn cluster_header(
                         .on_press(move |_| sharing.set(true))
                         .child(Icon::new(IconType::Share01).size(ACTION_ICON_SIZE)),
                 )
-                .maybe(running, |el| {
-                    el.child(
-                        Button::new()
-                            .danger()
-                            .icon()
-                            .width(Size::px(ACTION_HEIGHT))
-                            .height(Size::px(ACTION_HEIGHT))
-                            .tooltip(t("oneclient.layout.cluster.stop_game"))
-                            .on_press(move |_| kill_dispatch.kill_cluster(cluster_id))
-                            .child(Icon::new(IconType::Square).size(ACTION_ICON_SIZE)),
-                    )
-                })
+                .maybe_child(stop_tooltip.map(|tooltip| {
+                    Button::new()
+                        .danger()
+                        .icon()
+                        .width(Size::px(ACTION_HEIGHT))
+                        .height(Size::px(ACTION_HEIGHT))
+                        .tooltip(tooltip)
+                        .on_press(move |_| kill_dispatch.kill_cluster(cluster_id))
+                        .child(Icon::new(IconType::Square).size(ACTION_ICON_SIZE))
+                }))
                 .child(
                     Button::new()
                         .primary()

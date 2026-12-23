@@ -108,6 +108,10 @@ pub fn auth_file() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("auth.json"))
 }
 
+pub fn damaged_auth_file() -> PathsResult<PathBuf> {
+    Ok(config_dir()?.join("auth.json.corrupt"))
+}
+
 pub fn themes_dir() -> PathsResult<PathBuf> {
     Ok(config_dir()?.join("themes"))
 }

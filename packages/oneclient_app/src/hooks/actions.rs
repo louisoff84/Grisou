@@ -1302,6 +1302,10 @@ impl Actions {
         let Ok(state) = launcher::state() else { return };
         if !state.games.kill(cluster_id) {
             tracing::debug!(cluster_id, "kill requested but no tracked process");
+        } else if !state.games.is_running(cluster_id) {
+            self.notify(t("oneclient.actions.launch.cancelling.title"))
+                .body(t("oneclient.actions.launch.cancelling.body"))
+                .send();
         }
     }
 
@@ -2713,8 +2717,17 @@ async fn launch(actions: &Actions, cluster_id: ClusterId, extra_jvm_arg: Option<
         )
         .await
         {
-            let message = err
-                .downcast_ref::<oneclient_core::LauncherError>()
+            let cause = err.downcast_ref::<oneclient_core::LauncherError>();
+            // Already back to idle, and nothing went wrong
+            if matches!(
+                cause,
+                Some(oneclient_core::LauncherError::GameError(
+                    oneclient_core::game::GameError::LaunchCancelled
+                ))
+            ) {
+                return;
+            }
+            let message = cause
                 .map_or_else(|| format!("{err:#}"), |err| format!("{err:#}"));
             events.game_failed(cluster_id, message);
         }
